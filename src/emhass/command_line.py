@@ -9,6 +9,7 @@ import logging
 import os
 import pathlib
 import pickle
+import shutil
 import threading
 import time as _time
 import uuid
@@ -41,6 +42,9 @@ from emhass.retrieve_hass import RetrieveHass
 from emhass.utils import log_runtime_banner, stage_timer
 
 default_csv_filename = "opt_res_latest.csv"
+default_latest_metadata_filename = "opt_res_latest.json"
+default_archive_dirname = "optimization_archive"
+default_archive_retention_hours = 24
 default_pkl_suffix = "_mlf.pkl"
 default_metadata_json = "metadata.json"
 test_df_literal = "test_df_final.pkl"
@@ -2916,6 +2920,7 @@ async def _set_input_data_dict(
         "opt": opt,
         "fcst": fcst,
         "costfun": costfun,
+        "action": set_type,
         "params": params,
         "stage_times": stage_times,
         **data_results,
@@ -2995,6 +3000,215 @@ def _log_optimization_summary(input_data_dict: dict, logger: logging.Logger) -> 
     logger.info(f"Optimization completed in {total:.1f}s (top: {top_name}={top_s:.1f}s, {pct}%)")
 
 
+def _json_safe(value):
+    """Convert common pandas/numpy timestamp and scalar types to JSON-safe values."""
+    if value is None:
+        return None
+    if isinstance(value, pd.Timestamp):
+        return value.isoformat()
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, pathlib.Path):
+        return str(value)
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
+def _format_archive_timestamp(run_at: str) -> str:
+    return run_at.replace(":", "-")
+
+
+def _timestamp_to_iso(timestamp) -> str | None:
+    if timestamp is None or pd.isna(timestamp):
+        return None
+    ts = pd.Timestamp(timestamp)
+    if ts.tzinfo is None:
+        ts = ts.tz_localize(UTC)
+    return ts.isoformat()
+
+
+def _optimization_step_minutes(opt_res: pd.DataFrame) -> float | None:
+    if len(opt_res.index) < 2:
+        return None
+    freq = getattr(opt_res.index, "freq", None)
+    if freq is not None:
+        return pd.Timedelta(freq).total_seconds() / 60
+    return (pd.Timestamp(opt_res.index[1]) - pd.Timestamp(opt_res.index[0])).total_seconds() / 60
+
+
+def _build_thermal_load_metadata(input_data_dict: dict, opt_res: pd.DataFrame) -> list[dict]:
+    optim_conf = input_data_dict.get("optim_conf", {})
+    def_load_config = optim_conf.get("def_load_config", [])
+    thermal_loads = []
+    for idx, load_config in enumerate(def_load_config):
+        if not isinstance(load_config, dict):
+            continue
+        thermal_key = next(
+            (key for key in ("thermal_config", "thermal_battery") if key in load_config),
+            None,
+        )
+        if thermal_key is None:
+            continue
+        thermal_config = load_config.get(thermal_key, {})
+        temperature_column = f"T_deferrable{idx}"
+        power_column = f"P_deferrable{idx}"
+        thermal_loads.append(
+            {
+                "load_index": idx,
+                "load_type": load_config.get("load_type", thermal_key),
+                "label": load_config.get("label", thermal_key),
+                "start_temperature": _json_safe(thermal_config.get("start_temperature")),
+                "temperature_column": temperature_column if temperature_column in opt_res else None,
+                "power_column": power_column if power_column in opt_res else None,
+            }
+        )
+    return thermal_loads
+
+
+def _build_optimization_archive_metadata(
+    input_data_dict: dict,
+    opt_res: pd.DataFrame,
+    run_at: datetime,
+) -> dict:
+    run_at_iso = run_at.isoformat()
+    horizon_start = _timestamp_to_iso(opt_res.index[0]) if len(opt_res.index) else None
+    horizon_end = _timestamp_to_iso(opt_res.index[-1]) if len(opt_res.index) else None
+    try:
+        emhass_version = version("emhass")
+    except Exception:
+        emhass_version = None
+    return {
+        "schema_version": 1,
+        "run_at": run_at_iso,
+        "action": input_data_dict.get("action", "unknown"),
+        "source_file": default_csv_filename,
+        "emhass_version": emhass_version,
+        "optimization_horizon": {
+            "start": horizon_start,
+            "end": horizon_end,
+            "step_minutes": _optimization_step_minutes(opt_res),
+        },
+        "thermal_loads": _build_thermal_load_metadata(input_data_dict, opt_res),
+    }
+
+
+def _archive_retention_cutoff(emhass_conf: dict, now: datetime) -> datetime:
+    retention_hours = emhass_conf.get(
+        "optimization_archive_retention_hours", default_archive_retention_hours
+    )
+    return now - timedelta(hours=float(retention_hours))
+
+
+def _prune_optimization_archive(emhass_conf: dict, logger: logging.Logger, now: datetime):
+    data_path = pathlib.Path(emhass_conf["data_path"])
+    archive_dir = data_path / default_archive_dirname
+    if not archive_dir.exists():
+        return
+    cutoff = _archive_retention_cutoff(emhass_conf, now).timestamp()
+    for csv_path in archive_dir.glob("opt_res_*.csv"):
+        try:
+            if csv_path.stat().st_mtime >= cutoff:
+                continue
+            json_path = csv_path.with_suffix(".json")
+            csv_path.unlink(missing_ok=True)
+            json_path.unlink(missing_ok=True)
+        except Exception as err:
+            logger.warning(f"Unable to prune archived optimization result {csv_path}: {err}")
+
+
+def _read_latest_metadata(metadata_path: pathlib.Path) -> dict | None:
+    if not metadata_path.exists():
+        return None
+    try:
+        with open(metadata_path, "rb") as metadata_file:
+            return orjson.loads(metadata_file.read())
+    except Exception:
+        return None
+
+
+def _archive_existing_latest_optimization(
+    input_data_dict: dict,
+    logger: logging.Logger,
+    now: datetime,
+):
+    data_path = pathlib.Path(input_data_dict["emhass_conf"]["data_path"])
+    latest_path = data_path / default_csv_filename
+    latest_metadata_path = data_path / default_latest_metadata_filename
+    if not latest_path.exists():
+        return
+
+    archive_dir = data_path / default_archive_dirname
+    archive_dir.mkdir(parents=True, exist_ok=True)
+
+    metadata = _read_latest_metadata(latest_metadata_path)
+    if metadata is None:
+        run_at = datetime.fromtimestamp(latest_path.stat().st_mtime, UTC)
+        try:
+            opt_res_latest = pd.read_csv(latest_path, index_col="timestamp")
+            opt_res_latest.index = pd.to_datetime(opt_res_latest.index)
+            metadata = _build_optimization_archive_metadata(input_data_dict, opt_res_latest, run_at)
+        except Exception as err:
+            logger.warning(f"Unable to build metadata for existing latest optimization: {err}")
+            metadata = {
+                "schema_version": 1,
+                "run_at": run_at.isoformat(),
+                "action": "unknown",
+                "source_file": default_csv_filename,
+                "emhass_version": None,
+                "optimization_horizon": {
+                    "start": None,
+                    "end": None,
+                    "step_minutes": None,
+                },
+                "thermal_loads": [],
+            }
+    archive_timestamp = _format_archive_timestamp(metadata["run_at"])
+    archive_path = archive_dir / f"opt_res_{archive_timestamp}.csv"
+    suffix = 1
+    while archive_path.exists():
+        archive_path = archive_dir / f"opt_res_{archive_timestamp}_{suffix}.csv"
+        suffix += 1
+    archive_metadata_path = archive_path.with_suffix(".json")
+
+    shutil.copy2(latest_path, archive_path)
+    with open(archive_metadata_path, "wb") as metadata_file:
+        metadata_file.write(orjson.dumps(_json_safe(metadata), option=orjson.OPT_INDENT_2))
+    logger.info(f"Archived previous optimization result to {archive_path}")
+    _prune_optimization_archive(input_data_dict["emhass_conf"], logger, now)
+
+
+def _write_optimization_results(
+    input_data_dict: dict,
+    logger: logging.Logger,
+    opt_res: pd.DataFrame,
+    filename: str,
+):
+    if is_dry_run(input_data_dict):
+        return
+    data_path = pathlib.Path(input_data_dict["emhass_conf"]["data_path"])
+    metadata = None
+    if filename == default_csv_filename:
+        now = datetime.now(UTC).astimezone()
+        try:
+            _archive_existing_latest_optimization(input_data_dict, logger, now)
+        except Exception as err:
+            logger.warning(f"Unable to archive previous optimization result: {err}")
+        metadata = _build_optimization_archive_metadata(input_data_dict, opt_res, now)
+    _write_results(input_data_dict, opt_res, filename)
+    if metadata is not None:
+        metadata_path = data_path / default_latest_metadata_filename
+        try:
+            with open(metadata_path, "wb") as metadata_file:
+                metadata_file.write(orjson.dumps(_json_safe(metadata), option=orjson.OPT_INDENT_2))
+        except Exception as err:
+            logger.warning(f"Unable to write optimization metadata sidecar {metadata_path}: {err}")
+
+
 async def perfect_forecast_optim(
     input_data_dict: dict,
     logger: logging.Logger,
@@ -3053,7 +3267,7 @@ async def perfect_forecast_optim(
     else:  # Just save the latest optimization results
         filename = default_csv_filename
     if not debug:
-        _write_results(input_data_dict, opt_res, filename)
+        _write_optimization_results(input_data_dict, logger, opt_res, filename)
     if not isinstance(input_data_dict["params"], dict):
         params = orjson.loads(input_data_dict["params"])
     else:
@@ -3300,7 +3514,7 @@ async def dayahead_forecast_optim(
     else:  # Just save the latest optimization results
         filename = default_csv_filename
     if not debug:
-        _write_results(input_data_dict, opt_res_dayahead, filename)
+        _write_optimization_results(input_data_dict, logger, opt_res_dayahead, filename)
 
     if not isinstance(input_data_dict["params"], dict):
         params = orjson.loads(input_data_dict["params"])
@@ -3459,7 +3673,7 @@ async def naive_mpc_optim(
     else:  # Just save the latest optimization results
         filename = default_csv_filename
     if not debug:
-        _write_results(input_data_dict, opt_res_naive_mpc, filename)
+        _write_optimization_results(input_data_dict, logger, opt_res_naive_mpc, filename)
 
     if not isinstance(input_data_dict["params"], dict):
         params = orjson.loads(input_data_dict["params"])

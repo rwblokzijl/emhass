@@ -27,14 +27,19 @@ from emhass.command_line import (
     OptimizationCacheKey,
     SetupContext,
     _apply_df_freq_horizon,
+    _build_optimization_archive_metadata,
     _get_closest_index,
     _load_opt_res_latest,
     _prepare_dayahead_optim,
     _publish_and_update_freq,
     _publish_from_saved_entities,
+    _write_optimization_results,
     adjust_pv_forecast,
     continual_publish,
     dayahead_forecast_optim,
+    default_archive_dirname,
+    default_csv_filename,
+    default_latest_metadata_filename,
     export_influxdb_to_csv,
     forecast_model_fit,
     forecast_model_predict,
@@ -5941,6 +5946,127 @@ class TestWeatherCsvShorterThanGrid(unittest.IsolatedAsyncioTestCase):
             result = await self._inputs("dayahead-optim", self.CSV_ROWS_SHIPPED, fall_back)
         self.assertFalse(result)
         self.assertTrue(any("48 rows for 50 forecast steps" in m for m in logs.output))
+
+
+class TestOptimizationResultArchiving(unittest.TestCase):
+    def _input_data_dict(self, data_path):
+        return {
+            "emhass_conf": {"data_path": data_path},
+            "optim_conf": {
+                "def_load_config": [
+                    {
+                        "label": "DHW",
+                        "load_type": "dhw",
+                        "thermal_config": {"start_temperature": 46.2},
+                    },
+                    {
+                        "label": "UFH",
+                        "load_type": "ufh",
+                        "thermal_battery": {"start_temperature": None},
+                    },
+                ]
+            },
+            "action": "dayahead-optim",
+        }
+
+    def _opt_res(self, start, values):
+        index = pd.date_range(start, periods=len(values), freq="1h", tz="Europe/Amsterdam")
+        return pd.DataFrame(
+            {
+                "P_deferrable0": values,
+                "T_deferrable0": [46.2 + i for i, _ in enumerate(values)],
+                "P_deferrable1": [v / 2 for v in values],
+                "T_deferrable1": [20.0 + i for i, _ in enumerate(values)],
+            },
+            index=index,
+        )
+
+    def test_latest_write_creates_metadata_without_archive_on_first_run(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            data_path = pathlib.Path(tmp_dir)
+            input_data_dict = self._input_data_dict(data_path)
+            _write_optimization_results(
+                input_data_dict,
+                logger,
+                self._opt_res("2026-04-30 09:00", [1.0, 2.0]),
+                default_csv_filename,
+            )
+
+            self.assertTrue((data_path / default_csv_filename).exists())
+            self.assertTrue((data_path / default_latest_metadata_filename).exists())
+            self.assertFalse((data_path / default_archive_dirname).exists())
+
+            metadata = json.loads((data_path / default_latest_metadata_filename).read_text())
+            self.assertEqual(metadata["schema_version"], 1)
+            self.assertEqual(metadata["action"], "dayahead-optim")
+            self.assertEqual(metadata["source_file"], default_csv_filename)
+            self.assertEqual(metadata["optimization_horizon"]["step_minutes"], 60)
+            self.assertEqual(metadata["thermal_loads"][0]["label"], "DHW")
+            self.assertEqual(metadata["thermal_loads"][1]["load_type"], "ufh")
+
+    def test_second_latest_write_archives_previous_csv_and_sidecar(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            data_path = pathlib.Path(tmp_dir)
+            input_data_dict = self._input_data_dict(data_path)
+            _write_optimization_results(
+                input_data_dict,
+                logger,
+                self._opt_res("2026-04-30 09:00", [1.0, 2.0]),
+                default_csv_filename,
+            )
+            first_metadata = json.loads((data_path / default_latest_metadata_filename).read_text())
+
+            _write_optimization_results(
+                input_data_dict,
+                logger,
+                self._opt_res("2026-04-30 10:00", [3.0, 4.0]),
+                default_csv_filename,
+            )
+
+            archive_dir = data_path / default_archive_dirname
+            archived_csvs = list(archive_dir.glob("opt_res_*.csv"))
+            archived_jsons = list(archive_dir.glob("opt_res_*.json"))
+            self.assertEqual(len(archived_csvs), 1)
+            self.assertEqual(len(archived_jsons), 1)
+
+            archived_df = pd.read_csv(archived_csvs[0], index_col="timestamp")
+            self.assertEqual(archived_df["P_deferrable0"].tolist(), [1.0, 2.0])
+            archived_metadata = json.loads(archived_jsons[0].read_text())
+            self.assertEqual(archived_metadata["run_at"], first_metadata["run_at"])
+            self.assertEqual(
+                archived_metadata["optimization_horizon"]["start"],
+                "2026-04-30T09:00:00+02:00",
+            )
+
+            latest_df = pd.read_csv(data_path / default_csv_filename, index_col="timestamp")
+            self.assertEqual(latest_df["P_deferrable0"].tolist(), [3.0, 4.0])
+
+    def test_named_optimization_file_does_not_archive_latest(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            data_path = pathlib.Path(tmp_dir)
+            input_data_dict = self._input_data_dict(data_path)
+            _write_optimization_results(
+                input_data_dict,
+                logger,
+                self._opt_res("2026-04-30 09:00", [1.0, 2.0]),
+                "opt_res_dayahead_2026_04_30.csv",
+            )
+
+            self.assertTrue((data_path / "opt_res_dayahead_2026_04_30.csv").exists())
+            self.assertFalse((data_path / default_latest_metadata_filename).exists())
+            self.assertFalse((data_path / default_archive_dirname).exists())
+
+    def test_archive_metadata_builder_handles_empty_results(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            input_data_dict = self._input_data_dict(pathlib.Path(tmp_dir))
+            metadata = _build_optimization_archive_metadata(
+                input_data_dict,
+                pd.DataFrame(),
+                datetime(2026, 4, 30, 9, 0, tzinfo=UTC),
+            )
+            self.assertIsNone(metadata["optimization_horizon"]["start"])
+            self.assertIsNone(metadata["optimization_horizon"]["end"])
+            self.assertIsNone(metadata["optimization_horizon"]["step_minutes"])
 
 
 if __name__ == "__main__":
