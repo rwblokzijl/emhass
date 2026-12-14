@@ -37,7 +37,9 @@ dependencies = [
     "aiofiles",
     "jinja2",
     "aiohttp",
-    "orjson",
+    # orjson has unpatched critical vulnerabilities (Trail of Bits, 2026-12-10).
+    # The extra makes every "import orjson" load the fixed fork.
+    "meteorjson[orjson]>=3.13,<4",
     "websockets>=16.0",
     "uvicorn==0.30.6",
     "influxdb>=5.3.1",
@@ -74,6 +76,7 @@ emhass = { workspace = true }
 [tool.uv]
 default-groups = "all"
 package = true
+exclude-dependencies = ["orjson"]
 
 [tool.hatch.version]
 path = "src/emhass/__init__.py"
